@@ -1,0 +1,26 @@
+# PTQ INT2 config for DeiT-Tiny on CIFAR-100
+seed: 42
+device: cuda
+dataset: cifar100
+data_root: ./data
+model: deit_tiny_patch16_224
+pretrained: true
+num_classes: 100
+img_size: 224
+batch_size: 128
+num_workers: 4
+output_dir: ./outputs
+
+# Source FP32 checkpoint
+fp32_checkpoint: ./outputs/checkpoints/deit_tiny_fp32.pth
+
+# Quantization settings
+num_bits: 2
+symmetric: true
+per_channel: false
+calibration_batches: 32
+layers: all
+
+# Output checkpoint
+checkpoint_path: ./outputs/checkpoints/deit_tiny_ptq_int2.pth
+log_file: ./outputs/logs/ptq_int2.log

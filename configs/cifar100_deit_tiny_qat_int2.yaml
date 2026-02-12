@@ -1,0 +1,28 @@
+# QAT INT2 config for DeiT-Tiny on CIFAR-100
+seed: 42
+device: cuda
+dataset: cifar100
+data_root: ./data
+model: deit_tiny_patch16_224
+pretrained: true
+num_classes: 100
+img_size: 224
+batch_size: 128
+num_workers: 4
+output_dir: ./outputs
+
+# Source checkpoint (FP32 or PTQ)
+fp32_checkpoint: ./outputs/checkpoints/deit_tiny_fp32.pth
+
+# QAT settings
+num_bits: 2
+symmetric: true
+per_channel: false
+epochs: 20
+lr: 1.0e-4
+weight_decay: 0.05
+warmup_epochs: 2
+
+# Output checkpoint
+checkpoint_path: ./outputs/checkpoints/deit_tiny_qat_int2.pth
+log_file: ./outputs/logs/qat_int2.log
