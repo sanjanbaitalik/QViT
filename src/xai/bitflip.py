@@ -1,8 +1,12 @@
-"""BitFlip experiments – measure the effect of flipping top-k salient bits."""
+"""BitFlip experiments – measure the effect of flipping top-k salient bits.
+
+Extended with plane-restricted flip utilities for bit-plane impact analysis.
+"""
 
 from __future__ import annotations
 
 import copy
+import random as stdlib_random
 from typing import Dict, List, Optional, Tuple
 
 import torch
@@ -197,3 +201,142 @@ def bitflip_topk(
         results[method_name] = method_results
 
     return results
+
+
+# ── Plane-restricted bitflip utilities ───────────────────────────────
+
+def _build_plane_ranking(
+    quant_info: Dict[str, dict],
+    num_bits: int,
+    target_plane: int,
+    mode: str = "random",
+    saliency_dict: Optional[Dict[str, Dict[str, torch.Tensor]]] = None,
+) -> List[Tuple[str, int, int, float]]:
+    """Build a ranking of bit positions restricted to a single bit-plane.
+
+    Parameters
+    ----------
+    target_plane : int
+        Only positions with ``bit_index == target_plane`` are included.
+    mode : str
+        ``'random'`` – random order within the plane.
+        ``'saliency'`` – descending saliency within the plane (requires
+        *saliency_dict*).
+
+    Returns
+    -------
+    List of (layer_name, flat_idx, bit_idx, score)
+    """
+    entries: List[Tuple[str, int, int, float]] = []
+
+    if mode == "saliency" and saliency_dict is not None:
+        for layer_name, sal in saliency_dict.items():
+            full = sal["bit_saliency_full"]  # [*w_shape, num_bits]
+            flat = full.reshape(-1, num_bits)
+            for wi in range(flat.shape[0]):
+                entries.append((layer_name, wi, target_plane,
+                                flat[wi, target_plane].item()))
+        entries.sort(key=lambda t: t[3], reverse=True)
+    else:
+        for layer_name, meta in quant_info.items():
+            n_elems = meta["q_int"].numel()
+            for wi in range(n_elems):
+                entries.append((layer_name, wi, target_plane,
+                                stdlib_random.random()))
+        stdlib_random.shuffle(entries)
+
+    return entries
+
+
+@torch.no_grad()
+def bitflip_plane(
+    model: nn.Module,
+    batch: torch.Tensor,
+    labels: torch.Tensor,
+    k: int,
+    target_plane: int,
+    num_bits: int = 4,
+    signed: bool = True,
+    symmetric: bool = True,
+    per_channel: bool = False,
+    layers: str = "all",
+    device: str = "cuda",
+    quant_meta: Optional[dict] = None,
+    mode: str = "random",
+    saliency_dict: Optional[Dict[str, Dict[str, torch.Tensor]]] = None,
+) -> dict:
+    """Flip *k* bits restricted to *target_plane* and measure impact.
+
+    Parameters
+    ----------
+    target_plane : int
+        The bit-plane index (0 = LSB, num_bits-1 = MSB).
+    mode : str
+        ``'random'`` or ``'saliency'``.
+    saliency_dict : dict or None
+        Required when ``mode='saliency'``.
+
+    Returns
+    -------
+    dict  with ``delta_logit``, ``delta_conf``, ``class_changed_frac``.
+    """
+    model = copy.deepcopy(model).to(device).eval()
+    batch = batch.to(device)
+    labels = labels.to(device)
+
+    quant_info = _get_quant_info(model, num_bits, symmetric, per_channel,
+                                  layers, device, quant_meta)
+
+    # Baseline
+    logits_orig = model(batch)
+    conf_orig = torch.softmax(logits_orig, dim=-1)
+    pred_orig = logits_orig.argmax(dim=-1)
+    target_logit_orig = logits_orig.gather(1, pred_orig.unsqueeze(1)).squeeze(1)
+    target_conf_orig = conf_orig.gather(1, pred_orig.unsqueeze(1)).squeeze(1)
+
+    ranking = _build_plane_ranking(quant_info, num_bits, target_plane,
+                                    mode=mode, saliency_dict=saliency_dict)
+
+    # Clone quant info
+    flipped_info = {}
+    for ln, meta in quant_info.items():
+        flipped_info[ln] = {"q_int": meta["q_int"].clone(),
+                            "scale": meta["scale"], "module": meta["module"]}
+
+    actual_k = min(k, len(ranking))
+    for i in range(actual_k):
+        ln, wi, bi, _ = ranking[i]
+        if ln not in flipped_info:
+            continue
+        q = flipped_info[ln]["q_int"]
+        q_flat = q.view(-1)
+        elem = q_flat[wi].unsqueeze(0)
+        bits = int_to_bits(elem, num_bits, signed=signed)
+        bits[..., bi] = 1 - bits[..., bi]
+        q_flat[wi] = bits_to_int(bits, num_bits, signed=signed).squeeze(0)
+
+    # Rebuild model
+    m_flip = copy.deepcopy(model).to(device).eval()
+    for ln, fi in flipped_info.items():
+        parts = ln.split(".")
+        parent = m_flip
+        for p in parts[:-1]:
+            parent = getattr(parent, p)
+        linear = getattr(parent, parts[-1])
+        w_new = _dequantize(fi["q_int"], fi["scale"], num_bits, signed)
+        linear.weight.data.copy_(w_new)
+
+    logits_flip = m_flip(batch)
+    conf_flip = torch.softmax(logits_flip, dim=-1)
+    pred_flip = logits_flip.argmax(dim=-1)
+    target_logit_flip = logits_flip.gather(1, pred_orig.unsqueeze(1)).squeeze(1)
+    target_conf_flip = conf_flip.gather(1, pred_orig.unsqueeze(1)).squeeze(1)
+
+    return {
+        "delta_logit": (target_logit_orig - target_logit_flip).mean().item(),
+        "delta_conf": (target_conf_orig - target_conf_flip).mean().item(),
+        "class_changed_frac": (pred_flip != pred_orig).float().mean().item(),
+        "plane": target_plane,
+        "k": actual_k,
+        "mode": mode,
+    }
