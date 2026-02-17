@@ -2,3 +2,10 @@ prompt.md
 
 data/
 outputs/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
